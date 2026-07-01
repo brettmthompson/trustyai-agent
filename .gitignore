@@ -27,3 +27,8 @@ dist/
 # Environment
 .env
 .env.local
+
+# Agent Eval
+eval/*
+eval.md
+eval.yaml

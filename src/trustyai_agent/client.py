@@ -156,3 +156,65 @@ class KubernetesClient:
         )
         logger.info(f"Created {plural} '{name}' in namespace '{namespace}'")
         return result
+
+    def get_cluster_scoped_custom_resource(
+        self,
+        group: str,
+        version: str,
+        plural: str,
+        name: str,
+    ) -> dict[str, Any] | None:
+        """
+        Get a cluster-scoped custom resource.
+
+        Args:
+            group: API group
+            version: API version
+            plural: Resource plural name
+            name: Resource name
+
+        Returns:
+            Resource object or None if not found
+        """
+        try:
+            return self.custom_objects.get_cluster_custom_object(
+                group=group,
+                version=version,
+                plural=plural,
+                name=name,
+            )
+        except ApiException as e:
+            if e.status == 404:
+                return None
+            raise
+
+    def patch_cluster_scoped_custom_resource(
+        self,
+        group: str,
+        version: str,
+        plural: str,
+        name: str,
+        patch: dict[str, Any],
+    ) -> dict[str, Any]:
+        """
+        Patch a cluster-scoped custom resource.
+
+        Args:
+            group: API group
+            version: API version
+            plural: Resource plural name
+            name: Resource name
+            patch: Patch body
+
+        Returns:
+            Patched resource object
+        """
+        result = self.custom_objects.patch_cluster_custom_object(
+            group=group,
+            version=version,
+            plural=plural,
+            name=name,
+            body=patch,
+        )
+        logger.info(f"Patched {plural} '{name}'")
+        return result

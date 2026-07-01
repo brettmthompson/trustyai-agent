@@ -15,49 +15,91 @@ async def create_user_workload_monitoring(
     retention: Annotated[str, "Prometheus retention period (e.g., '15d' for 15 days)"] = "15d",
     log_level: Annotated[str, "Prometheus log level (info, debug, warn, error)"] = "info",
     storage_size: Annotated[str | None, "Storage size for Prometheus PVC (e.g., '10Gi'). If not provided, no volumeClaimTemplate will be created"] = None,
+    update_if_exists: Annotated[bool, "If True, update existing ConfigMap with these settings. If False (default), preserve existing configuration."] = False,
 ) -> str:
     """
     Create user-workload-monitoring-config ConfigMap to configure Prometheus monitoring for user workloads.
 
     This configures the Prometheus instance that collects metrics from user-defined projects in OpenShift.
-    Idempotent - safe to call multiple times (skips if ConfigMap already exists to preserve existing configuration).
 
-    Typically called as the first step when setting up TrustyAI monitoring, before enable_user_workload_monitoring.
+    Idempotent - safe to call multiple times when update_if_exists=False
 
-    Returns a message indicating whether the ConfigMap was created or already existed, along with the configuration.
+    Parameter Selection Guide:
+
+    retention - Choose based on workload type and compliance needs:
+        • Development/testing: 7-15 days (minimal historical data needed)
+        • Production moderate volume: 30 days (balance storage cost vs history)
+        • High-throughput production: 60-90 days (more data for trend analysis)
+        • Compliance requirements: 90+ days (regulatory retention policies)
+
+    log_level - Use 'debug' only for troubleshooting (increases storage/performance overhead)
+
+    storage_size - Choose based on expected metrics volume (omit for ephemeral storage):
+        • Small/dev workloads: 5-10Gi or None (ephemeral)
+        • Medium production: 20-50Gi (typical production workload)
+        • High-throughput production: 100Gi+ (high cardinality/volume metrics)
+
+    update_if_exists - Set to True to merge new settings into existing ConfigMap. Default False preserves existing configuration.
+
+    Returns a message indicating whether the ConfigMap was created, updated, or skipped, along with the configuration.
     """
     k8s_client = KubernetesClient()
     namespace = "openshift-user-workload-monitoring"
     configmap_name = "user-workload-monitoring-config"
 
-    config_lines = [
-        "prometheus:",
-        f"  logLevel: {log_level}",
-        f"  retention: {retention}",
-    ]
+    # Build desired prometheus configuration
+    prometheus_config = {
+        "logLevel": log_level,
+        "retention": retention,
+    }
 
     if storage_size:
-        config_lines.extend([
-            "  volumeClaimTemplate:",
-            "    spec:",
-            "      resources:",
-            "        requests:",
-            f"          storage: {storage_size}",
-        ])
+        prometheus_config["volumeClaimTemplate"] = {
+            "spec": {
+                "resources": {
+                    "requests": {
+                        "storage": storage_size
+                    }
+                }
+            }
+        }
 
-    config_data = "\n".join(config_lines) + "\n"
+    # Check if ConfigMap exists
+    existing_cm = k8s_client.get_configmap(name=configmap_name, namespace=namespace)
 
-    try:
-        k8s_client.create_configmap(
+    if existing_cm:
+        # ConfigMap exists
+        if not update_if_exists:
+            # Default: preserve existing
+            return f"ConfigMap '{configmap_name}' already exists in namespace '{namespace}'. Skipping to preserve existing configuration. Call with update_if_exists=True to update settings."
+
+        # Merge with existing config (if it has valid YAML, otherwise start fresh)
+        existing_yaml = existing_cm.data.get("config.yaml", "")
+        if existing_yaml:
+            config = yaml.safe_load(existing_yaml) or {}
+        else:
+            config = {}
+
+        config["prometheus"] = prometheus_config
+        config_data = yaml.dump(config)
+
+        k8s_client.update_configmap(
             name=configmap_name,
             namespace=namespace,
-            data={"config.yaml": config_data},
+            data={"config.yaml": config_data}
         )
-        return f"Created ConfigMap '{configmap_name}' in namespace '{namespace}'\n\nConfiguration:\n{config_data}"
-    except ApiException as e:
-        if e.status == 409:
-            return f"ConfigMap '{configmap_name}' already exists in namespace '{namespace}'. Skipping to preserve existing configuration."
-        raise
+        return f"Updated ConfigMap '{configmap_name}' in namespace '{namespace}' (merged with existing configuration)\n\nNew configuration:\n{config_data}"
+
+    # ConfigMap doesn't exist - create from scratch
+    config = {"prometheus": prometheus_config}
+    config_data = yaml.dump(config)
+
+    k8s_client.create_configmap(
+        name=configmap_name,
+        namespace=namespace,
+        data={"config.yaml": config_data},
+    )
+    return f"Created ConfigMap '{configmap_name}' in namespace '{namespace}'\n\nConfiguration:\n{config_data}"
 
 
 @mcp.tool()
@@ -69,8 +111,6 @@ async def enable_user_workload_monitoring() -> str:
     This allows Prometheus to scrape metrics from user namespaces.
 
     Idempotent - safe to call multiple times. Preserves other existing monitoring configuration settings.
-
-    Typically called after create_user_workload_monitoring and before creating TrustyAI services.
 
     Returns a message indicating the current state or the action taken.
     """
@@ -100,6 +140,64 @@ async def enable_user_workload_monitoring() -> str:
 
 
 @mcp.tool()
+async def enable_trustyai_operator(
+    dsc_name: Annotated[str, "Name of the DataScienceCluster"] = "default-dsc",
+) -> str:
+    """
+    Enable the TrustyAI operator in the OpenShift AI DataScienceCluster.
+
+    Sets the TrustyAI component managementState to "Managed" in the DataScienceCluster.
+    This is required before creating any TrustyAI services - the operator must be running
+    to reconcile TrustyAIService custom resources into actual pods.
+
+    Idempotent - safe to call multiple times. If TrustyAI is already enabled, returns current state.
+
+    Prerequisites: OpenShift AI (RHOAI) must be installed with a DataScienceCluster created.
+
+    Returns a message indicating whether TrustyAI was enabled or already enabled.
+    """
+    k8s_client = KubernetesClient()
+
+    # Get the DataScienceCluster
+    dsc = k8s_client.get_cluster_scoped_custom_resource(
+        group="datasciencecluster.opendatahub.io",
+        version="v2",
+        plural="datascienceclusters",
+        name=dsc_name,
+    )
+
+    if not dsc:
+        raise Exception(f"DataScienceCluster '{dsc_name}' not found.")
+
+    # Check current state
+    current_state = dsc.get("spec", {}).get("components", {}).get("trustyai", {}).get("managementState")
+
+    if current_state == "Managed":
+        return "TrustyAI operator is already enabled (managementState: Managed)"
+
+    # Patch to set managementState to Managed
+    patch = {
+        "spec": {
+            "components": {
+                "trustyai": {
+                    "managementState": "Managed"
+                }
+            }
+        }
+    }
+
+    k8s_client.patch_cluster_scoped_custom_resource(
+        group="datasciencecluster.opendatahub.io",
+        version="v2",
+        plural="datascienceclusters",
+        name=dsc_name,
+        patch=patch,
+    )
+
+    return f"Enabled TrustyAI operator (changed managementState from '{current_state}' to 'Managed')\n\nThe TrustyAI operator pods should start in the opendatahub namespace shortly."
+
+
+@mcp.tool()
 async def create_trustyai_service(
     namespace: Annotated[str, "Namespace where the model is deployed"],
     name: Annotated[str, "Name for the TrustyAI service"] = "trustyai-service",
@@ -113,14 +211,34 @@ async def create_trustyai_service(
     Create a TrustyAIService custom resource for model monitoring and explainability.
 
     This creates the TrustyAI service instance that monitors model predictions, stores inference data,
-    and calculates fairness/bias metrics. Requires the TrustyAI operator to be installed and enabled
-    in the OpenShift cluster.
+    and calculates fairness/bias metrics.
 
     Idempotent - safe to call multiple times (skips if service already exists in the namespace to preserve
     existing configuration).
 
-    Typically called after monitoring is configured via create_user_workload_monitoring and
-    enable_user_workload_monitoring.
+    Prerequisites (must be called in order):
+    1. enable_trustyai_operator - Enable TrustyAI operator in the DataScienceCluster
+    2. create_user_workload_monitoring - Configure Prometheus monitoring settings
+    3. enable_user_workload_monitoring - Enable cluster monitoring for user projects
+    4. Then call this tool to create the TrustyAI service
+
+    Parameter Selection Guide:
+
+    storage_size - Choose based on expected model inference volume:
+        • Development/testing: 1-2Gi (small sample datasets)
+        • Low-volume production: 5Gi (< 1000 requests/hour)
+        • Medium-volume production: 10-20Gi (1000-10000 requests/hour)
+        • High-volume production: 50Gi+ (> 10000 requests/hour)
+
+    metrics_schedule - Choose based on monitoring requirements vs overhead:
+        • Real-time monitoring needs: 5s (default, high responsiveness)
+        • Standard monitoring: 10-30s (balance freshness vs overhead)
+        • High-volume models (reduce overhead): 30-60s (lower CPU/memory impact)
+
+    metrics_batch_size - Choose based on inference volume:
+        • Low volume: 5000 (default, sufficient for most cases)
+        • Medium volume: 10000 (faster processing for moderate loads)
+        • High volume: 20000+ (optimize for high-throughput scenarios)
 
     Returns a message indicating whether the service was created or already existed, along with the
     resource specification.
